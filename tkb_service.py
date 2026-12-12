@@ -232,6 +232,7 @@ def parse_pdf(pdf: bytes, pdf_url: str, title: str) -> dict:
         # The Friday afternoon third period sits about 27 pt above the
         # Saturday label. A 35 pt cutoff drops that row for every class.
         starts[7] = days[7] - 20
+        starts[8] = float("inf")
         # The An Sơn title can shift down on later pages. Locate it above the
         # class headings instead of relying on a fixed page coordinate.
         first_class_y = min(y for _, y, t in words if CLASS_RE.match(t))
@@ -243,7 +244,7 @@ def parse_pdf(pdf: bytes, pdf_url: str, title: str) -> dict:
             if code in parsed:
                 raise ValueError(f"Duplicate class {code}")
             parsed[code] = {"campus": campus, "days": {str(d): [] for d in range(2, 8)}}
-        for day in range(2, 7):
+        for day in range(2, 8):
             day_periods = [(y, period) for y, period in periods if starts[day] <= y < starts[day + 1]]
             session = "Sáng"
             previous = 0
