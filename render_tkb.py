@@ -69,16 +69,16 @@ def _draw_grid(canvas, *, title: str, name: str, snapshot: dict,
 
     has_fifth = any(
         item["session"] == "Sáng" and item["period"] == 5
-        for day in range(2, 7) for item in rows_by_day.get(str(day), [])
+        for day in range(2, 8) for item in rows_by_day.get(str(day), [])
     )
     morning_periods = range(1, 6 if has_fifth else 5)
     afternoon_start = len(morning_periods) + 1
     afternoon_end = afternoon_start + 2
-    rows = [["BUỔI", "TIẾT", "THỨ 2", "THỨ 3", "THỨ 4", "THỨ 5", "THỨ 6"]]
+    rows = [["BUỔI", "TIẾT", "THỨ 2", "THỨ 3", "THỨ 4", "THỨ 5", "THỨ 6", "THỨ 7"]]
     for session, periods in (("Sáng", morning_periods), ("Chiều", range(1, 4))):
         for i, period in enumerate(periods):
             row = [session if i == 0 else "", str(period)]
-            for day in range(2, 7):
+            for day in range(2, 8):
                 items = [x for x in rows_by_day.get(str(day), [])
                          if x["session"] == session and x["period"] == period]
                 if is_teacher:
@@ -119,14 +119,14 @@ def _draw_grid(canvas, *, title: str, name: str, snapshot: dict,
             ("FONTSIZE", (0, 1), (1, -1), 10),
             ("TEXTCOLOR", (2, 1), (-1, -1), NAVY),
         ]
-        subject_width = (table_width - 110) / 5 - 12
+        subject_width = (table_width - 110) / 6 - 12
         for row_index, row in enumerate(rows[1:], start=1):
             for col_index, subject in enumerate(row[2:], start=2):
                 size = 16.5
                 while size > 10 and pdfmetrics.stringWidth(subject, "DejaVuBold", size) > subject_width:
                     size -= 0.5
                 style.append(("FONTSIZE", (col_index, row_index), (col_index, row_index), size))
-    table = Table(rows, colWidths=[65, 45] + [(table_width - 110) / 5] * 5,
+    table = Table(rows, colWidths=[65, 45] + [(table_width - 110) / 6] * 6,
                   rowHeights=row_heights)
     table.setStyle(TableStyle(style))
     table_y = height - 95 - sum(row_heights)
@@ -212,7 +212,7 @@ def render_teacher_png(snapshot: dict, name: str, full_name: str,
     y += 51
     draw.line((margin, y, width - margin, y), fill=blue, width=3)
 
-    for day in range(2, 7):
+    for day in range(2, 8):
         daily = [item for item in items if item["day"] == str(day)]
         daily.sort(key=lambda item: (item["session"] != "Sáng", item["period"], item["class"]))
         y += 18
