@@ -227,11 +227,24 @@ def parse_pdf(pdf: bytes, pdf_url: str, title: str,
             raise ValueError(f"Page {page_no + 1}: weekday sequence changed")
         if day_indexes is not None and len(day_indexes) != len(days):
             raise ValueError("Day mapping does not match the PDF")
+        # Some PDFs show Saturday only as a merged "1_4" enrichment block.
+        # The previous rule picked Friday afternoon's period 1 as Saturday's
+        # start, moving every Friday afternoon lesson to Saturday.
+        activity_starts = [y for x, y, token in words
+                           if 125 < x < 160 and token == "1_4"]
         starts = []
-        for day_y, _ in days:
+        for day_y, printed_day in days:
             # Day labels follow the first morning period. The PDF can merge
             # week 17 and 18, repeating Monday and Tuesday near the bottom.
             candidates = [y for y, period in periods if period == 1 and day_y - 60 < y < day_y - 25]
+            if printed_day == 7:
+                # A Saturday block can begin with "1_4" instead of a
+                # numbered teaching period. It is closer to the day label
+                # than Friday afternoon's period 1.
+                candidates += [y for y in activity_starts if day_y - 60 < y < day_y]
+                if candidates:
+                    starts.append(max(candidates))
+                    continue
             if len(candidates) != 1:
                 raise ValueError(f"Page {page_no + 1}: missing start of day at {day_y}")
             starts.append(candidates[0])
@@ -407,6 +420,8 @@ def response(snapshot: dict, class_code: str, day: str | None = None) -> dict:
         for d in day_list:
             items = entry["days"][d]
             if not items:
+                if day == d:
+                    lines.append(f"Thứ {d}: không có tiết học trong TKB.")
                 continue
             lines.append(f"Thứ {d}:")
             for item in items:
