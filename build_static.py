@@ -1,6 +1,6 @@
 """Precompute fast static Zalo Dynamic API replies from the latest school PDF."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html import unescape
 import hashlib
 import json
@@ -15,7 +15,7 @@ from render_tkb import render_class_png, render_teacher_png
 from tkb_service import (PAGE_URL, fetch_latest, fetch_pdf_url, parse_pdf, response,
                          teacher_display_name, teacher_response,
                          teacher_schedules, teacher_slug, unresolved_composite_lessons,
-                         unresolved_response)
+                         unresolved_response, words_by_page)
 
 
 OUTPUT = Path(__file__).with_name("public")
@@ -39,6 +39,60 @@ def load_recent_mirror() -> dict:
     if len(snapshot["classes"]) < 15 or not snapshot["pdf_url"].startswith("https://thcscamchinhcl.quangtri.edu.vn/"):
         raise ValueError("External timetable copy is incomplete")
     return snapshot
+
+
+def parse_drive_sections(pdf: bytes, url: str) -> list[dict]:
+    """Read each campus pair separately; one pair may span two school weeks."""
+    snapshots = []
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "source.pdf"
+        source.write_bytes(pdf)
+        subprocess.run(["pdfseparate", str(source), str(Path(folder) / "page-%d.pdf")],
+                       check=True, capture_output=True, timeout=30)
+        pages = sorted(Path(folder).glob("page-*.pdf"),
+                       key=lambda path: int(path.stem.split("-")[-1]))
+        if not pages or len(pages) % 2:
+            raise ValueError("PDF does not contain campus page pairs")
+        for index in range(0, len(pages), 2):
+            pair = Path(folder) / f"pair-{index}.pdf"
+            subprocess.run(["pdfunite", str(pages[index]), str(pages[index + 1]), str(pair)],
+                           check=True, capture_output=True, timeout=30)
+            section = pair.read_bytes()
+            content = subprocess.check_output(["pdftotext", "-layout", str(pair), "-"],
+                                              timeout=20).decode("utf-8", errors="replace")
+            heading = re.search(
+                r"TUẦN\s+(\d+)(?:\s*\+\s*(\d+))?\s+TỪ\s+NGÀY\s+(\d{1,2}/\d{1,2}/\d{4})",
+                content, re.I,
+            )
+            if not heading:
+                raise ValueError(f"Page pair {index // 2 + 1} has no readable heading")
+            first_week, second_week = int(heading.group(1)), heading.group(2)
+            first_date = datetime.strptime(heading.group(3), "%d/%m/%Y").date()
+            if second_week is None:
+                title = f"Thời khóa biểu tuần {first_week} - Từ {first_date:%d/%m/%Y}"
+                snapshots.append(parse_pdf(section, url, title))
+                continue
+            second_week = int(second_week)
+            if second_week != first_week + 1:
+                raise ValueError("Combined weeks are not consecutive")
+            day_sequences = [[day for _, day in sorted((y, int(t)) for x, y, t in words
+                              if 70 < x < 85 and t in {"2", "3", "4", "5", "6", "7"})]
+                             for words in words_by_page(section)]
+            if len(day_sequences) != 2 or day_sequences[0] != day_sequences[1]:
+                raise ValueError("Campus pages have different weekday sequences")
+            days = day_sequences[0]
+            split = next((i for i in range(1, len(days)) if days[i] <= days[i - 1]), None)
+            if split is None or days[0] != 2 or days[split] != 2:
+                raise ValueError("Cannot identify the boundary between combined weeks")
+            for week, start, mapping in (
+                (first_week, first_date, tuple(day if i < split else None
+                                                for i, day in enumerate(days))),
+                (second_week, first_date + timedelta(days=7),
+                 tuple(day if i >= split else None for i, day in enumerate(days))),
+            ):
+                title = f"Thời khóa biểu tuần {week} - Từ {start:%d/%m/%Y}"
+                snapshots.append(parse_pdf(section, url, title, mapping))
+    return snapshots
 
 
 def load_drive_pdf() -> dict:
@@ -67,20 +121,12 @@ def load_drive_pdf() -> dict:
                     pdf = response.read(10_000_001)
                 if len(pdf) > 10_000_000 or not pdf.startswith(b"%PDF-"):
                     raise ValueError("Invalid or oversized PDF")
-                with tempfile.NamedTemporaryFile(suffix=".pdf") as temporary:
-                    temporary.write(pdf)
-                    temporary.flush()
-                    content = subprocess.check_output(
-                        ["pdftotext", "-layout", temporary.name, "-"], timeout=20,
-                    ).decode("utf-8", errors="replace")
-                heading = re.search(r"TUẦN\s+(\d+)\s+TỪ\s+NGÀY\s+(\d{1,2}/\d{1,2}/\d{4})", content, re.I)
-                if not heading:
-                    raise ValueError("PDF has no readable timetable heading")
-                title = f"Thời khóa biểu tuần {heading.group(1)} - Từ {heading.group(2)}"
-                snapshot = parse_pdf(pdf, url, title)
-                start = datetime.strptime(snapshot["start_date"], "%d/%m/%Y").date()
-                if -7 <= (date.today() - start).days <= 13:
-                    candidates.append((start, priority, snapshot))
+                for snapshot in parse_drive_sections(pdf, url):
+                    start = datetime.strptime(snapshot["start_date"], "%d/%m/%Y").date()
+                    # Publish the next Monday's schedule from Friday onward.
+                    # A multiweek PDF must not replace the current week early.
+                    if -3 <= (date.today() - start).days <= 13:
+                        candidates.append((start, priority, snapshot))
             except Exception as exc:
                 print(f"Drive PDF {name} cannot be parsed: {exc}")
     if not candidates:
