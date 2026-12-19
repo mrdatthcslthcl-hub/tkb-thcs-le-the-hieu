@@ -208,7 +208,8 @@ def words_by_page(pdf: bytes):
         ]
 
 
-def parse_pdf(pdf: bytes, pdf_url: str, title: str) -> dict:
+def parse_pdf(pdf: bytes, pdf_url: str, title: str,
+              day_indexes: tuple[int, ...] | None = None) -> dict:
     match = re.search(r"tuần\s+(\d+).*?từ\s+(\d{1,2}/\d{1,2}/\d{4})", title, re.I)
     if not match:
         raise ValueError("Timetable title has no week and start date")
@@ -217,22 +218,24 @@ def parse_pdf(pdf: bytes, pdf_url: str, title: str) -> dict:
     parsed: dict[str, dict] = {}
     for page_no, words in enumerate(words_by_page(pdf)):
         headers = sorted((x, t.split("-", 1)[0]) for x, y, t in words if 75 < y < 175 and CLASS_RE.match(t))
-        days = {int(t): y for x, y, t in words if 70 < x < 85 and t in {"2", "3", "4", "5", "6", "7"}}
+        days = sorted((y, int(t)) for x, y, t in words
+                      if 70 < x < 85 and t in {"2", "3", "4", "5", "6", "7"})
         periods = sorted((y, int(t)) for x, y, t in words if 130 < x < 160 and y > 100 and t in {"1", "2", "3", "4", "5"})
-        if not headers or set(days) != set(range(2, 8)) or len(periods) < 25:
+        if not headers or len(days) != 6 or len(periods) < 25:
             raise ValueError(f"Page {page_no + 1}: timetable grid changed")
-        starts = {}
-        for day in range(2, 7):
-            # Friday's heading can sit lower when the preceding afternoon has
-            # an extra merged activity row (about 53 pt instead of 34 pt).
-            candidates = [y for y, period in periods if period == 1 and days[day] - 60 < y < days[day] - 25]
+        if day_indexes is None and [day for _, day in days] != list(range(2, 8)):
+            raise ValueError(f"Page {page_no + 1}: weekday sequence changed")
+        if day_indexes is not None and len(day_indexes) != len(days):
+            raise ValueError("Day mapping does not match the PDF")
+        starts = []
+        for day_y, _ in days:
+            # Day labels follow the first morning period. The PDF can merge
+            # week 17 and 18, repeating Monday and Tuesday near the bottom.
+            candidates = [y for y, period in periods if period == 1 and day_y - 60 < y < day_y - 25]
             if len(candidates) != 1:
-                raise ValueError(f"Page {page_no + 1}: missing start of day {day}")
-            starts[day] = candidates[0]
-        # The Friday afternoon third period sits about 27 pt above the
-        # Saturday label. A 35 pt cutoff drops that row for every class.
-        starts[7] = days[7] - 20
-        starts[8] = float("inf")
+                raise ValueError(f"Page {page_no + 1}: missing start of day at {day_y}")
+            starts.append(candidates[0])
+        starts.append(float("inf"))
         # The An Sơn title can shift down on later pages. Locate it above the
         # class headings instead of relying on a fixed page coordinate.
         first_class_y = min(y for _, y, t in words if CLASS_RE.match(t))
@@ -244,8 +247,12 @@ def parse_pdf(pdf: bytes, pdf_url: str, title: str) -> dict:
             if code in parsed:
                 raise ValueError(f"Duplicate class {code}")
             parsed[code] = {"campus": campus, "days": {str(d): [] for d in range(2, 8)}}
-        for day in range(2, 8):
-            day_periods = [(y, period) for y, period in periods if starts[day] <= y < starts[day + 1]]
+        for day_index, (_, printed_day) in enumerate(days):
+            day = printed_day if day_indexes is None else day_indexes[day_index]
+            if day is None:
+                continue
+            day_periods = [(y, period) for y, period in periods
+                           if starts[day_index] <= y < starts[day_index + 1]]
             session = "Sáng"
             previous = 0
             for y, period in day_periods:
@@ -278,7 +285,8 @@ def parse_pdf(pdf: bytes, pdf_url: str, title: str) -> dict:
                         })
     if not start_date or len(parsed) < 15:
         raise ValueError("PDF has no complete timetable")
-    if any(sum(map(len, item["days"].values())) < 15 for item in parsed.values()):
+    minimum_lessons = 6 if day_indexes is not None else 15
+    if any(sum(map(len, item["days"].values())) < minimum_lessons for item in parsed.values()):
         raise ValueError("At least one class has too few lessons")
     return {"week": week, "start_date": start_date, "title": title, "pdf_url": pdf_url, "classes": parsed}
 
