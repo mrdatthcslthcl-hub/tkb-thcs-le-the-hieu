@@ -26,9 +26,9 @@ def snapshot_files() -> tuple[dict, dict, dict]:
     return status, teachers, drive
 
 
-def image_relative_path(status: dict, group: str, name: str) -> str:
-    start = datetime.strptime(status["starts"], "%d/%m/%Y").date()
-    return f"anh/{start.isoformat()}-tuan-{status['week']}/{group}/{name}.png"
+def image_relative_path(week: dict, group: str, name: str) -> str:
+    start = datetime.strptime(week["starts"], "%d/%m/%Y").date()
+    return f"anh/{start.isoformat()}-tuan-{week['week']}/{group}/{name}.png"
 
 
 def text_reply(message: str) -> dict:
@@ -67,22 +67,28 @@ def timetable_reply(class_code: str = "", teacher: str = "") -> dict:
         if not name or not TEACHER_SLUG.fullmatch(name):
             return text_reply("Em chưa tìm thấy giáo viên này trong TKB hiện tại. Anh/chị kiểm tra lại tên.")
         group, reply_path = "gv", PUBLIC / "gv" / f"{name}.json"
+        weeks = [{"week": status["week"], "starts": status["starts"]}]
     else:
         name = class_code.strip().upper()
         if not CLASS_CODE.fullmatch(name) or name not in status["classes"]:
             return text_reply("Em chưa tìm thấy lớp này. Anh/chị nhập mã lớp, ví dụ 7A2.")
         group, reply_path = "lop", PUBLIC / f"{name}.json"
-    item = drive.get(image_relative_path(status, group, name), {})
-    if not item.get("id") or not item.get("view_url"):
-        return text_reply("Ảnh TKB đang được cập nhật. Anh/chị vui lòng thử lại sau.")
+        weeks = status.get("display_weeks") or [{"week": status["week"], "starts": status["starts"]}]
     reply = read_json(reply_path)
     messages = reply["content"]["messages"]
-    if len(messages) < 2 or messages[1].get("type") != "image":
+    if len(messages) != 2 * len(weeks):
         raise ValueError(f"Invalid image reply: {reply_path}")
-    for button in messages[0].get("buttons", []):
-        if button.get("name") == "Mở ảnh TKB":
-            button["url"] = item["view_url"]
-    messages[1]["image_url"] = f"https://drive.google.com/uc?export=view&id={item['id']}"
+    for offset, week in enumerate(weeks):
+        item = drive.get(image_relative_path(week, group, name), {})
+        if not item.get("id") or not item.get("view_url"):
+            return text_reply("Ảnh TKB đang được cập nhật. Anh/chị vui lòng thử lại sau.")
+        label, picture = messages[2 * offset:2 * offset + 2]
+        if label.get("type") != "text" or picture.get("type") != "image":
+            raise ValueError(f"Invalid image pair: {reply_path}")
+        for button in label.get("buttons", []):
+            if button.get("name") == "Mở ảnh TKB":
+                button["url"] = item["view_url"]
+        picture["image_url"] = f"https://drive.google.com/uc?export=view&id={item['id']}"
     return reply
 
 
@@ -91,8 +97,11 @@ def verify_snapshot() -> dict:
     if len(status["classes"]) != 21 or len(teachers["teachers"]) != status["teacher_count"]:
         raise ValueError("Timetable class or teacher count is incomplete")
     for code in status["classes"]:
-        if not (PUBLIC / f"{code}.json").is_file() or not drive.get(image_relative_path(status, "lop", code), {}).get("id"):
-            raise ValueError(f"Missing class image: {code}")
+        if not (PUBLIC / f"{code}.json").is_file():
+            raise ValueError(f"Missing class reply: {code}")
+        for week in status.get("display_weeks") or [{"week": status["week"], "starts": status["starts"]}]:
+            if not drive.get(image_relative_path(week, "lop", code), {}).get("id"):
+                raise ValueError(f"Missing class image: {code}, week {week['week']}")
     for item in teachers["teachers"]:
         slug = Path(item["path"]).stem
         if not (PUBLIC / item["path"]).is_file() or not drive.get(image_relative_path(status, "gv", slug), {}).get("id"):

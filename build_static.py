@@ -95,8 +95,8 @@ def parse_drive_sections(pdf: bytes, url: str) -> list[dict]:
     return snapshots
 
 
-def load_drive_pdf() -> dict:
-    """Choose the newest readable weekly PDF, preferring the shared source folder."""
+def load_drive_pdf() -> list[dict]:
+    """Choose the newest readable PDF and retain all weeks printed in it."""
     candidates = []
     for priority, folder_id in enumerate((DRIVE_BACKUP_FOLDER_ID, DRIVE_SOURCE_FOLDER_ID)):
         try:
@@ -121,17 +121,23 @@ def load_drive_pdf() -> dict:
                     pdf = response.read(10_000_001)
                 if len(pdf) > 10_000_000 or not pdf.startswith(b"%PDF-"):
                     raise ValueError("Invalid or oversized PDF")
-                for snapshot in parse_drive_sections(pdf, url):
+                snapshots = parse_drive_sections(pdf, url)
+                eligible_starts = []
+                for snapshot in snapshots:
                     start = datetime.strptime(snapshot["start_date"], "%d/%m/%Y").date()
-                    # Publish the next Monday's schedule from Friday onward.
+                    # Keep the current school week through Friday; publish the
+                    # next Monday's schedule on Saturday's scheduled run.
                     # A multiweek PDF must not replace the current week early.
-                    if -3 <= (date.today() - start).days <= 13:
-                        candidates.append((start, priority, snapshot))
+                    if -2 <= (date.today() - start).days <= 13:
+                        eligible_starts.append(start)
+                if eligible_starts:
+                    candidates.append((max(eligible_starts), priority, snapshots))
             except Exception as exc:
                 print(f"Drive PDF {name} cannot be parsed: {exc}")
     if not candidates:
         raise ValueError("No recent, readable PDF in the shared Drive folder")
-    return max(candidates, key=lambda item: (item[0], item[1]))[2]
+    return sorted(max(candidates, key=lambda item: (item[0], item[1]))[2],
+                  key=lambda item: datetime.strptime(item["start_date"], "%d/%m/%Y"))
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -158,23 +164,34 @@ def unavailable_teacher_response(name: str) -> dict:
 
 def image_response(title: str, image_url: str) -> dict:
     """Keep a clickable fallback if Zalo cannot preview the image URL."""
-    return {"version": "chatbot", "content": {"messages": [
-        {"type": "text", "text": title,
-         "buttons": [{"name": "Mở ảnh TKB", "type": "url", "url": image_url},
-                     {"name": "Xem TKB chung", "type": "url", "url": PAGE_URL}]},
-        {"type": "image", "image_url": image_url, "caption": title},
-    ]}}
+    return multi_image_response([(title, image_url)])
+
+
+def multi_image_response(items: list[tuple[str, str]]) -> dict:
+    messages = []
+    for title, image_url in items:
+        messages.extend([
+            {"type": "text", "text": title,
+             "buttons": [{"name": "Mở ảnh TKB", "type": "url", "url": image_url},
+                         {"name": "Xem TKB chung", "type": "url", "url": PAGE_URL}]},
+            {"type": "image", "image_url": image_url, "caption": title},
+        ])
+    return {"version": "chatbot", "content": {"messages": messages}}
 
 
 def main() -> None:
     try:
-        snapshot = load_drive_pdf()
+        snapshots = load_drive_pdf()
+        eligible = [item for item in snapshots if
+                    -2 <= (date.today() - datetime.strptime(item["start_date"], "%d/%m/%Y").date()).days <= 13]
+        snapshot = eligible[-1]
         source_mode = "drive_pdf"
     except Exception as exc:
         print(f"Drive PDF unavailable: {exc}; trying the school timetable")
         try:
             pdf, pdf_url, title = fetch_latest()
             snapshot = parse_pdf(pdf, pdf_url, title)
+            snapshots = [snapshot]
             source_mode = "school"
         except Exception as school_exc:
             print(f"School timetable unavailable: {school_exc}; trying the published copy")
@@ -182,11 +199,15 @@ def main() -> None:
             try:
                 pdf = fetch_pdf_url(mirror["pdf_url"])
                 snapshot = parse_pdf(pdf, mirror["pdf_url"], mirror["title"])
+                snapshots = [snapshot]
                 source_mode = "published_pdf"
             except Exception as pdf_exc:
                 print(f"School PDF unavailable: {pdf_exc}; using the published data")
                 snapshot = mirror
+                snapshots = [snapshot]
                 source_mode = "published_copy"
+    if any(set(item["classes"]) != set(snapshot["classes"]) for item in snapshots):
+        raise ValueError("Weeks in the PDF do not have the same class list")
     teachers = teacher_schedules(snapshot)
     slugs = [teacher_slug(name) for name in teachers]
     if any(not slug for slug in slugs) or len(slugs) != len(set(slugs)):
@@ -210,12 +231,16 @@ def main() -> None:
                     old_image.unlink()
     for code in sorted(snapshot["classes"]):
         if fresh:
-            relative = f"{image_folder}/lop/{code}.png"
-            render_class_png(snapshot, code, OUTPUT / relative)
-            write_json(OUTPUT / f"{code}.json", image_response(
-                f"TKB lớp {code} — tuần {snapshot['week']}, từ {snapshot['start_date']}",
-                f"{IMAGE_BASE_URL}/{relative}",
-            ))
+            week_images = []
+            for item in snapshots:
+                week_start = datetime.strptime(item["start_date"], "%d/%m/%Y").date()
+                relative = f"anh/{week_start.isoformat()}-tuan-{item['week']}/lop/{code}.png"
+                render_class_png(item, code, OUTPUT / relative)
+                week_images.append((
+                    f"TKB lớp {code} — tuần {item['week']}, từ {item['start_date']}",
+                    f"{IMAGE_BASE_URL}/{relative}",
+                ))
+            write_json(OUTPUT / f"{code}.json", multi_image_response(week_images))
         else:
             write_json(OUTPUT / f"{code}.json", response(snapshot, code))
         for day in range(2, 8):
@@ -280,6 +305,8 @@ def main() -> None:
     write_json(OUTPUT / "status.json", {
         "week": snapshot["week"],
         "starts": snapshot["start_date"],
+        "display_weeks": [{"week": item["week"], "starts": item["start_date"]}
+                          for item in snapshots],
         "timetable_fingerprint": timetable_fingerprint(snapshot),
         "source": snapshot["pdf_url"],
         "update_source": source_mode,

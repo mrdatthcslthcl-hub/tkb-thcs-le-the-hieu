@@ -90,27 +90,36 @@ def teacher_file_names(paths: list[Path]) -> dict[Path, str]:
 
 
 def point_responses_to_drive(paths: dict[str, list[Path]], entries: dict) -> None:
-    """Publish only current-week image replies after every Drive upload succeeds."""
+    """Point every displayed week at its own uploaded Drive image."""
     updates = []
     for group, group_paths in paths.items():
+        replies = {}
         for image_path in group_paths:
             relative = image_path.relative_to(PUBLIC).as_posix()
             item = entries.get(relative, {})
-            file_id = item.get("id")
-            view_url = item.get("view_url")
-            if not file_id or not view_url:
+            if not item.get("id") or not item.get("view_url"):
                 raise RuntimeError(f"No Drive image for {relative}")
             reply_path = (PUBLIC / f"{image_path.stem}.json" if group == "lop"
                           else PUBLIC / "gv" / f"{image_path.stem}.json")
+            replies.setdefault(reply_path, {})[relative] = item
+        for reply_path, images in replies.items():
             reply = json.loads(reply_path.read_text(encoding="utf-8"))
             messages = reply["content"]["messages"]
-            if len(messages) < 2 or messages[1].get("type") != "image":
+            if len(messages) != 2 * len(images):
                 raise RuntimeError(f"Image reply is missing from {reply_path}")
-            image_url = f"https://drive.google.com/uc?export=view&id={file_id}"
-            for button in messages[0].get("buttons", []):
-                if button.get("name") == "Mở ảnh TKB":
-                    button["url"] = view_url
-            messages[1]["image_url"] = image_url
+            for index in range(0, len(messages), 2):
+                label, picture = messages[index:index + 2]
+                if label.get("type") != "text" or picture.get("type") != "image":
+                    raise RuntimeError(f"Invalid image pair in {reply_path}")
+                relative = next((path for path in images
+                                 if picture.get("image_url", "").endswith(path)), None)
+                if relative is None:
+                    raise RuntimeError(f"Cannot match image in {reply_path}")
+                item = images.pop(relative)
+                for button in label.get("buttons", []):
+                    if button.get("name") == "Mở ảnh TKB":
+                        button["url"] = item["view_url"]
+                picture["image_url"] = f"https://drive.google.com/uc?export=view&id={item['id']}"
             updates.append((reply_path, reply))
     for reply_path, reply in updates:
         reply_path.write_text(json.dumps(reply, ensure_ascii=False,
@@ -133,18 +142,26 @@ def main() -> None:
     for old_path in sorted(entries):
         match = re.search(r"/(lop|gv)/([^/]+\.png)$", old_path)
         if match:
-            latest_by_name[(match.group(1), match.group(2))] = entries[old_path]
+            latest_by_name[(match.group(1), entries[old_path].get("drive_name", match.group(2)))] = entries[old_path]
     for relative, item in entries.items():
         if "/lop/" in relative:
             item.setdefault("drive_name", Path(relative).name)
     status = json.loads((PUBLIC / "status.json").read_text(encoding="utf-8"))
-    date_iso = f"{status['starts'][6:10]}-{status['starts'][3:5]}-{status['starts'][:2]}"
-    week = f"{date_iso}-tuan-{status['week']}"
-    image_root = PUBLIC / "anh" / week
-    paths = {group: sorted((image_root / group).glob("*.png")) for group in ("lop", "gv")}
-    if not status["teacher_count"] or len(paths["lop"]) != len(status["classes"]) or len(paths["gv"]) != status["teacher_count"]:
+    display_weeks = status.get("display_weeks") or [{"week": status["week"], "starts": status["starts"]}]
+    def week_folder(item: dict) -> str:
+        starts = item["starts"]
+        return f"{starts[6:10]}-{starts[3:5]}-{starts[:2]}-tuan-{item['week']}"
+    week = week_folder({"week": status["week"], "starts": status["starts"]})
+    paths = {
+        "lop": sorted(path for item in display_weeks
+                      for path in (PUBLIC / "anh" / week_folder(item) / "lop").glob("*.png")),
+        "gv": sorted((PUBLIC / "anh" / week / "gv").glob("*.png")),
+    }
+    if (not status["teacher_count"] or len(paths["lop"]) != len(status["classes"]) * len(display_weeks)
+            or len(paths["gv"]) != status["teacher_count"]):
         raise RuntimeError("Generated image count does not match the current timetable")
-    drive_names = {path: path.name for path in paths["lop"]}
+    drive_names = {path: f"{path.stem}-tuan-{path.parent.parent.name.rsplit('-tuan-', 1)[-1]}.png"
+                   for path in paths["lop"]}
     drive_names.update(teacher_file_names(paths["gv"]))
     digests = {path: hashlib.sha256(path.read_bytes()).hexdigest()
                for group_paths in paths.values() for path in group_paths}
@@ -164,7 +181,7 @@ def main() -> None:
             relative = path.relative_to(PUBLIC).as_posix()
             digest = digests[path]
             drive_name = drive_names[path]
-            previous = entries.get(relative) or latest_by_name.get((group, path.name), {})
+            previous = entries.get(relative) or latest_by_name.get((group, drive_name), {})
             if (previous.get("sha256") == digest and previous.get("folder") == CURRENT_FOLDER
                     and previous.get("drive_name") == drive_name and previous.get("view_url")
                     and previous.get("id")):
